@@ -73,9 +73,9 @@ Start
 
 ;	Test Subroutines
 ;	BL		specificAim1_LEDs
-	BL		specificAim2_buttons
+; 	BL		specificAim2_buttons
 ;	BL		specificAim3_buzzer
-;	BL		specificAim4_motor
+	BL		specificAim4_motor
 	NOP
 
 ; *********** START YOUR CODE FOR SPECIFIC AIM 5 HERE *****************
