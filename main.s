@@ -12,12 +12,13 @@
 ;   compared to the original rhythm; the smaller total error wins.
 ;   The servo points at the winner's button and the winner's LED blinks
 ;   (all 3 LEDs blink + servo centers on a tie). Press SW1 to play again.
+;   SW1 also restarts the round at ANY time (during the rhythm or tapping).
 ;
 ; Hardware map:
 ;   PB0 = Player 1 LED     PB1 = middle/status LED     PB2 = Player 2 LED
 ;   PC4 = Player 1 button  PC5 = Player 2 button  (active low, pull-ups)
 ;   PD2 = passive buzzer   PA2 = servo signal
-;   PF4 = SW1 on the LaunchPad = START / play again (already wired on board)
+;   PF4 = SW1 on the LaunchPad = START / RESTART (already wired on board)
 	
 		THUMB
 				
@@ -36,6 +37,7 @@ LED_MID_ADDR        EQU 0x40005008  ; PB1 only
 LEDS_PLAYER_ADDR    EQU 0x40005014  ; PB0 + PB2 only
 BUTTONS_ADDR        EQU 0x400060C0  ; PC4 + PC5 only
 SW1_ADDR            EQU 0x40025040  ; PF4 only (on-board SW1)
+NVIC_ST_CURRENT_R   EQU 0xE000E018  ; SysTick current value (extra randomness)
 
 LED_P1              EQU 0x01        ; PB0
 LED_MID             EQU 0x02        ; PB1
@@ -53,7 +55,7 @@ N_NOTES             EQU 8           ; beats in the rhythm (= taps per player)
 N_INTERVALS         EQU (N_NOTES-1) ; gaps between beats
 RHYTHM_MIN_MS       EQU 5000        ; random rhythm total must be 5-8 s
 RHYTHM_MAX_MS       EQU 8000
-BEEP_MS             EQU 150         ; length of each beep
+BEEP_MS             EQU 150         ; length of each beep (multiple of 10)
 GAME_TONE           EQU 9091        ; 880 Hz  (half-period ticks)
 WIN_TONE            EQU 6079        ; 1316 Hz (half-period ticks)
 DEBOUNCE_MS         EQU 30          ; ignore button for 30 ms after a change
@@ -95,6 +97,7 @@ IntervalChoices
 
 Rhythm	SPACE	4*N_INTERVALS   ; this round's random gaps (ms)
 Seed	SPACE	4               ; random number generator state
+MainSP	SPACE	4               ; stack pointer at the top level (for restart)
 Player1	SPACE	P_SIZE
 Player2	SPACE	P_SIZE
 Score1	SPACE	4               ; total error (ms) -- add to Watch window
@@ -154,6 +157,12 @@ Start
 	NOP
 
 ; *********** START YOUR CODE FOR SPECIFIC AIM 5 HERE *****************
+
+; ---- 0. Remember the top-level stack pointer so a restart from inside
+;         any subroutine can throw away the nested calls ----
+	MOV	R0, SP
+	LDR	R1, =MainSP
+	STR	R0, [R1]
 
 ; ---- 1. Wait for SW1: servo centered, middle LED blinks ----
 	BL	WaitForStart
@@ -254,6 +263,37 @@ ShowWinner_LED
 ; *********************************************************************
 ; ************************* AIM 5 SUBROUTINES *************************
 ; *********************************************************************
+
+; ******************** CheckRestart ********************
+; If SW1 is pressed, abandons the current round (does NOT return).
+; Otherwise returns normally. Call it from loops during the round.
+; Modifies: R0, R1
+CheckRestart
+	LDR	R1, =SW1_ADDR
+	LDR	R0, [R1]
+	TST	R0, #SW1
+	BEQ	AbortRound              ; 0 = pressed
+	BX	LR
+
+; ******************** AbortRound ********************
+; Jumped to (not called) when SW1 is pressed mid-round.
+; Restores the top-level stack, turns the LEDs off, reseeds the random
+; number generator from this press, and starts a brand-new round.
+AbortRound
+	LDR	R0, =MainSP             ; unwind all nested subroutine calls
+	LDR	R0, [R0]
+	MOV	SP, R0
+
+	LDR	R1, =LEDS_ALL_ADDR      ; LEDs off
+	MOV	R0, #0
+	STR	R0, [R1]
+
+	LDR	R0, =NVIC_ST_CURRENT_R  ; extra randomness: SysTick count
+	LDR	R0, [R0]
+	BL	SeedFromPress           ; waits for SW1 release
+	B	StartRound
+
+
 
 ; ******************** WaitForStart ********************
 ; Keeps the servo centered and blinks the middle LED until SW1 is pressed,
@@ -390,9 +430,7 @@ PlayRhythm
 PlayRhythm_Loop
 	MOV	R0, #LED_MID            ; beep with middle LED on
 	STR	R0, [R6]
-	LDR	R0, =GAME_TONE
-	MOV	R1, #BEEP_MS
-	BL	Buzzer_Tone
+	BL	Beep
 	MOV	R0, #0
 	STR	R0, [R6]
 
@@ -401,11 +439,29 @@ PlayRhythm_Loop
 
 	LDR	R0, [R4], #4            ; R0 = interval, advance pointer
 	SUB	R0, R0, #BEEP_MS        ; silence = interval - beep length
-	BL	Wait_ms
+	BL	Wait_ms_Check           ; (SW1 restarts the round)
 	B	PlayRhythm_Loop
 
 PlayRhythm_Done
 	POP	{R4-R6, LR}
+	BX	LR
+
+
+
+; ******************** Beep ********************
+; Plays GAME_TONE for BEEP_MS, in 10 ms pieces so SW1 can still restart.
+; Modifies: R0-R3 (R4 saved)
+Beep
+	PUSH	{R4, LR}
+	MOV	R4, #(BEEP_MS/10)
+Beep_Loop
+	BL	CheckRestart
+	LDR	R0, =GAME_TONE
+	MOV	R1, #10
+	BL	Buzzer_Tone
+	SUBS	R4, R4, #1
+	BNE	Beep_Loop
+	POP	{R4, LR}
 	BX	LR
 
 
@@ -429,6 +485,7 @@ RecordTaps
 	MOV	R6, #0                  ; R6 = 1 once anyone has tapped
 
 RecordTaps_Loop
+	BL	CheckRestart            ; SW1 restarts the round
 	LDR	R0, =TICK_1MS           ; wait 1 ms
 	BL	SysTick_Wait
 	ADD	R4, R4, #1
@@ -605,6 +662,25 @@ ScorePlayer_Next
 ScorePlayer_Done
 	MOV	R0, R7
 	POP	{R4-R7, LR}
+	BX	LR
+
+
+
+; ******************** Wait_ms_Check ********************
+; Same as Wait_ms, but SW1 restarts the round during the wait.
+; Input: R0 = number of ms to wait.  Modifies: R0, R1, R3 (R4 saved)
+Wait_ms_Check
+	PUSH	{R4, LR}
+	MOVS	R4, R0
+	BEQ	Wait_ms_Check_Done
+Wait_ms_Check_Loop
+	BL	CheckRestart
+	LDR	R0, =TICK_1MS
+	BL	SysTick_Wait
+	SUBS	R4, R4, #1
+	BNE	Wait_ms_Check_Loop
+Wait_ms_Check_Done
+	POP	{R4, LR}
 	BX	LR
 
 
