@@ -285,6 +285,8 @@ ShowWinner_LED
 	BL	SeedFromPress
 	B	StartRound
 
+	LTORG                           ; literal pool (keeps LDR =constants in range)
+
 
 
 ; *********************************************************************
@@ -319,6 +321,8 @@ AbortRound
 	LDR	R0, [R0]
 	BL	SeedFromPress           ; waits for SW1 release
 	B	StartRound
+
+	LTORG                           ; literal pool (keeps LDR =constants in range)
 
 
 
@@ -398,6 +402,8 @@ ServoHome_Done
 	BL	Servo_Hold
 	POP	{R4, LR}
 	BX	LR
+
+	LTORG                           ; literal pool (keeps LDR =constants in range)
 
 
 
@@ -519,6 +525,8 @@ MakeRhythm_Loop
 
 	POP	{R4-R7, LR}
 	BX	LR
+
+	LTORG                           ; literal pool (keeps LDR =constants in range)
 
 
 
@@ -667,6 +675,8 @@ RecordTaps_Done
 	POP	{R4-R7, LR}
 	BX	LR
 
+	LTORG                           ; literal pool (keeps LDR =constants in range)
+
 
 
 ; ******************** Player_Init ********************
@@ -769,6 +779,8 @@ ScorePlayer_Done
 	MOV	R0, R7
 	POP	{R4-R7, LR}
 	BX	LR
+
+	LTORG                           ; literal pool (keeps LDR =constants in range)
 
 
 
