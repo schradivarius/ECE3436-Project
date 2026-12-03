@@ -10,8 +10,8 @@
 ;   back on their own button at the same time. Each player's LED lights
 ;   while their button is held. The time between consecutive taps is
 ;   compared to the original rhythm; the smaller total error wins.
-;   The servo points at the winner's button and the winner's LED blinks
-;   (all 3 LEDs blink + servo centers on a tie). Press SW1 to play again.
+;   The servo turns toward the winner's button and the winner's LED blinks
+;   (all 3 LEDs blink + servo stays home on a tie). Press SW1 to play again.
 ;   SW1 also restarts the round at ANY time (during the rhythm or tapping).
 ;
 ; Hardware map:
@@ -19,6 +19,12 @@
 ;   PC4 = Player 1 button  PC5 = Player 2 button  (active low, pull-ups)
 ;   PD2 = passive buzzer   PA2 = servo signal
 ;   PF4 = SW1 on the LaunchPad = START / RESTART (already wired on board)
+;
+; Servo note: the MG90S used here is the CONTINUOUS-ROTATION (360) version.
+;   It can't be told "go to position X" -- the pulse width only sets speed
+;   and direction (1.5 ms = stop). So the program keeps track of how far it
+;   has turned (ServoOffset, in 20 ms steps) and turns it back the same
+;   amount before every round. "Home" = where it was at first power-up.
 	
 		THUMB
 				
@@ -63,11 +69,16 @@ START_TIMEOUT       EQU 10000       ; give up if nobody taps within 10 s
 IDLE_TIMEOUT        EQU 3000        ; round ends 3 s after the last tap
 MISS_PENALTY        EQU 2000        ; ms of error per missing tap interval
 
-; Servo pulse widths (same values as specificAim4_motor.s)
-SERVO_P1            EQU 16000       ; 1.0 ms -> clockwise side   = Player 1
-SERVO_CENTER        EQU 24000       ; 1.5 ms -> center           = tie
-SERVO_P2            EQU 32000       ; 2.0 ms -> counterclockwise = Player 2
-SERVO_FRAMES        EQU 25          ; 25 x 20 ms = 0.5 s
+; Continuous-rotation servo (pulse width = speed/direction, not position)
+SERVO_STOP          EQU 24000       ; 1.5 ms -> stopped
+                                    ;  (if it creeps when it should be still,
+                                    ;   nudge this up/down by ~100-300)
+SERVO_SPIN_CW       EQU 20800       ; 1.3 ms -> slow clockwise   (toward P1)
+SERVO_SPIN_CCW      EQU 27200       ; 1.7 ms -> slow counterclockwise (toward P2)
+SPIN_FRAMES         EQU 15          ; turn for 15 x 20 ms = 0.3 s toward winner
+                                    ;  (raise/lower to turn more/less)
+SERVO_MAGIC         EQU 0x5E7A0C42  ; marks ServoOffset as valid after a reset
+MAX_OFFSET          EQU 200         ; bigger than this = RAM garbage, ignore
 
 ; Player record layout (one per player, in RAM)
 P_COUNT             EQU 0           ; # of taps recorded
@@ -98,6 +109,10 @@ IntervalChoices
 Rhythm	SPACE	4*N_INTERVALS   ; this round's random gaps (ms)
 Seed	SPACE	4               ; random number generator state
 MainSP	SPACE	4               ; stack pointer at the top level (for restart)
+ServoMagic	SPACE	4           ; = SERVO_MAGIC once ServoOffset is valid
+ServoOffset	SPACE	4           ; net turn from home in 20 ms steps (+ = CW)
+; NOTE: Startup.s does not clear RAM, so ServoMagic/ServoOffset survive the
+;       reset button. That's what lets the servo find home after a reset.
 Player1	SPACE	P_SIZE
 Player2	SPACE	P_SIZE
 Score1	SPACE	4               ; total error (ms) -- add to Watch window
@@ -164,7 +179,8 @@ Start
 	LDR	R1, =MainSP
 	STR	R0, [R1]
 
-; ---- 1. Wait for SW1: servo centered, middle LED blinks ----
+; ---- 1. Turn the servo back home, then wait for SW1 (middle LED blinks) ----
+	BL	ServoHome
 	BL	WaitForStart
 
 ; ---- 2. Make a new random rhythm and play it on the buzzer ----
@@ -172,6 +188,7 @@ StartRound
 	LDR	R1, =LEDS_ALL_ADDR      ; LEDs off
 	MOV	R0, #0
 	STR	R0, [R1]
+	BL	ServoHome               ; undo last round's turn toward the winner
 	BL	MakeRhythm
 	MOV	R0, #500                ; short pause after the start press
 	BL	Wait_ms
@@ -206,24 +223,24 @@ StartRound
 	BLO	Player1Wins
 	BHI	Player2Wins
 
-	LDR	R6, =SERVO_CENTER       ; tie: servo centered, all LEDs blink
+	MOV	R6, #0                  ; tie: servo stays home, all LEDs blink
 	MOV	R7, #LED_ALL
 	MOV	R0, #0
 	B	ShowWinner
 
 Player1Wins
-	LDR	R6, =SERVO_P1
+	MOV	R6, #1                  ; turn clockwise toward Player 1
 	MOV	R7, #LED_P1
 	MOV	R0, #1
 	B	ShowWinner
 
 Player2Wins
-	LDR	R6, =SERVO_P2
+	MOV	R6, #-1                 ; turn counterclockwise toward Player 2
 	MOV	R7, #LED_P2
 	MOV	R0, #2
 
 ; ---- 6. Show the winner until reset ----
-; R6 = servo pulse width, R7 = LED pattern
+; R6 = servo direction (+1 CW / -1 CCW / 0 none), R7 = LED pattern
 ShowWinner
 	LDR	R1, =Winner
 	STR	R0, [R1]
@@ -231,6 +248,16 @@ ShowWinner
 	LDR	R0, =WIN_TONE           ; victory beep
 	MOV	R1, #400
 	BL	Buzzer_Tone
+
+	CMP	R6, #0                  ; turn the servo toward the winner
+	BEQ	ShowWinner_Turned
+	MOV	R4, #SPIN_FRAMES
+ShowWinner_Turn
+	MOV	R0, R6
+	BL	ServoStep               ; one 20 ms step (also updates ServoOffset)
+	SUBS	R4, R4, #1
+	BNE	ShowWinner_Turn
+ShowWinner_Turned
 
 ; One 20 ms servo frame per pass so SW1 is checked every 20 ms.
 ; LED(s) toggle every 32 frames (~0.64 s) using bit 5 of the frame count.
@@ -244,7 +271,7 @@ ShowWinner_LED
 	LDR	R1, =LEDS_ALL_ADDR
 	STR	R0, [R1]
 
-	MOV	R0, R6                  ; keep servo pointed at the winner
+	LDR	R0, =SERVO_STOP         ; servo stays still, pointing at winner
 	MOV	R1, #1
 	BL	Servo_Hold
 	ADD	R4, R4, #1
@@ -295,8 +322,87 @@ AbortRound
 
 
 
+; ******************** ServoStep ********************
+; Turns the servo for one 20 ms step and records it in ServoOffset.
+; Input:  R0 = +1 (clockwise) or -1 (counterclockwise)
+; Output: none
+; Modifies: R0-R3 (R4 saved)
+ServoStep
+	PUSH	{R4, LR}
+	MOV	R4, R0                  ; R4 = direction
+	LDR	R0, =SERVO_SPIN_CCW
+	CMP	R4, #0
+	BLT	ServoStep_Go
+	LDR	R0, =SERVO_SPIN_CW
+ServoStep_Go
+	MOV	R1, #1                  ; one frame = 20 ms
+	BL	Servo_Hold
+
+	LDR	R1, =ServoOffset        ; ServoOffset += direction
+	LDR	R0, [R1]
+	ADD	R0, R0, R4
+	STR	R0, [R1]
+	POP	{R4, LR}
+	BX	LR
+
+
+
+; ******************** ServoHome ********************
+; Turns the servo back until ServoOffset = 0 (home).
+; If ServoMagic is wrong or ServoOffset is unreasonable (first power-up,
+; RAM is random), it just calls the current spot home.
+; Input: none   Output: none
+; Modifies: R0-R3 (R4 saved)
+ServoHome
+	PUSH	{R4, LR}
+	LDR	R1, =ServoMagic         ; is the saved offset trustworthy?
+	LDR	R0, [R1]
+	LDR	R2, =SERVO_MAGIC
+	CMP	R0, R2
+	BNE	ServoHome_Invalid
+
+	LDR	R1, =ServoOffset
+	LDR	R4, [R1]                ; R4 = offset (signed)
+	LDR	R2, =MAX_OFFSET
+	CMP	R4, R2
+	BGT	ServoHome_Invalid
+	RSB	R2, R2, #0              ; R2 = -MAX_OFFSET
+	CMP	R4, R2
+	BLT	ServoHome_Invalid
+
+ServoHome_Loop
+	CMP	R4, #0
+	BEQ	ServoHome_Done          ; home!
+	BGT	ServoHome_Back
+	MOV	R0, #1                  ; offset < 0 -> turn clockwise
+	B	ServoHome_Step
+ServoHome_Back
+	MOV	R0, #-1                 ; offset > 0 -> turn counterclockwise
+ServoHome_Step
+	BL	ServoStep
+	LDR	R1, =ServoOffset
+	LDR	R4, [R1]
+	B	ServoHome_Loop
+
+ServoHome_Invalid
+	LDR	R1, =ServoMagic         ; start tracking from here
+	LDR	R0, =SERVO_MAGIC
+	STR	R0, [R1]
+	LDR	R1, =ServoOffset
+	MOV	R0, #0
+	STR	R0, [R1]
+
+ServoHome_Done
+	LDR	R0, =SERVO_STOP         ; make sure it's stopped
+	MOV	R1, #1
+	BL	Servo_Hold
+	POP	{R4, LR}
+	BX	LR
+
+
+
 ; ******************** WaitForStart ********************
-; Keeps the servo centered and blinks the middle LED until SW1 is pressed,
+; Keeps the servo stopped and blinks the middle LED until SW1 is pressed,
 ; then uses the press to seed the random number generator.
 ; Input: none   Output: none
 ; Modifies: R0-R3 (R4 saved)
@@ -313,7 +419,7 @@ WaitForStart_LED
 	LDR	R1, =LED_MID_ADDR
 	STR	R0, [R1]
 
-	LDR	R0, =SERVO_CENTER       ; one 20 ms servo frame
+	LDR	R0, =SERVO_STOP         ; one 20 ms servo frame (stopped)
 	MOV	R1, #1
 	BL	Servo_Hold
 	ADD	R4, R4, #1
