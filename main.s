@@ -4,18 +4,20 @@
 ; Last Modified: 12/03/2026
 ; Brief description of the program:
 ;   Specific Aim 5 -- Two-Player Rhythm Duel.
-;   On reset the buzzer plays a ~6.6 s rhythm (the middle LED flashes with
-;   each beat). When the middle LED stays ON, both players tap the rhythm
+;   After reset the middle LED blinks: press SW1 (on the LaunchPad) to start.
+;   A new RANDOM 5-8 s rhythm is made each round (seeded by exactly how long
+;   SW1 was held) and played on the buzzer (middle LED flashes each beat). When the middle LED stays ON, both players tap the rhythm
 ;   back on their own button at the same time. Each player's LED lights
 ;   while their button is held. The time between consecutive taps is
 ;   compared to the original rhythm; the smaller total error wins.
 ;   The servo points at the winner's button and the winner's LED blinks
-;   (all 3 LEDs blink + servo centers on a tie). Press reset to play again.
+;   (all 3 LEDs blink + servo centers on a tie). Press SW1 to play again.
 ;
 ; Hardware map:
 ;   PB0 = Player 1 LED     PB1 = middle/status LED     PB2 = Player 2 LED
 ;   PC4 = Player 1 button  PC5 = Player 2 button  (active low, pull-ups)
 ;   PD2 = passive buzzer   PA2 = servo signal
+;   PF4 = SW1 on the LaunchPad = START / play again (already wired on board)
 	
 		THUMB
 				
@@ -33,6 +35,7 @@ LEDS_ALL_ADDR       EQU 0x4000501C  ; PB0-PB2
 LED_MID_ADDR        EQU 0x40005008  ; PB1 only
 LEDS_PLAYER_ADDR    EQU 0x40005014  ; PB0 + PB2 only
 BUTTONS_ADDR        EQU 0x400060C0  ; PC4 + PC5 only
+SW1_ADDR            EQU 0x40025040  ; PF4 only (on-board SW1)
 
 LED_P1              EQU 0x01        ; PB0
 LED_MID             EQU 0x02        ; PB1
@@ -40,12 +43,16 @@ LED_P2              EQU 0x04        ; PB2
 LED_ALL             EQU 0x07
 BTN_P1              EQU 0x10        ; PC4 (0 = pressed)
 BTN_P2              EQU 0x20        ; PC5 (0 = pressed)
+SW1                 EQU 0x10        ; PF4 (0 = pressed)
 
 ; Timing (16 MHz system clock)
 TICK_1MS            EQU 16000       ; SysTick ticks in 1 ms
 
 ; Rhythm / game settings
 N_NOTES             EQU 8           ; beats in the rhythm (= taps per player)
+N_INTERVALS         EQU (N_NOTES-1) ; gaps between beats
+RHYTHM_MIN_MS       EQU 5000        ; random rhythm total must be 5-8 s
+RHYTHM_MAX_MS       EQU 8000
 BEEP_MS             EQU 150         ; length of each beep
 GAME_TONE           EQU 9091        ; 880 Hz  (half-period ticks)
 WIN_TONE            EQU 6079        ; 1316 Hz (half-period ticks)
@@ -74,11 +81,10 @@ P_SIZE              EQU (P_TIMES + 4*N_NOTES)
 ; Constants and code area starts at address 0x0000.0000
 	AREA    MyConstants, DATA, READONLY, ALIGN=2		; Flash EEPROM
 
-; The rhythm: time from the start of one beep to the start of the next (ms).
-; N_NOTES beeps -> N_NOTES-1 intervals. Total = 6500 ms + last beep = ~6.65 s
-; Every value must be bigger than BEEP_MS.
-Rhythm
-	DCD	750, 750, 1500, 500, 500, 1000, 1500
+; Gap lengths (ms) the random rhythm is built from -- start of one beep to
+; the start of the next. Must be exactly 4 values, each bigger than BEEP_MS.
+IntervalChoices
+	DCD	500, 750, 1000, 1500
 			
 		 
 ; *********************************************************************
@@ -87,6 +93,8 @@ Rhythm
 ; SRAM variables area starts at address 0x2000.0000
 	AREA    MyVariables, DATA, READWRITE, ALIGN=2		; SRAM
 
+Rhythm	SPACE	4*N_INTERVALS   ; this round's random gaps (ms)
+Seed	SPACE	4               ; random number generator state
 Player1	SPACE	P_SIZE
 Player2	SPACE	P_SIZE
 Score1	SPACE	4               ; total error (ms) -- add to Watch window
@@ -147,15 +155,17 @@ Start
 
 ; *********** START YOUR CODE FOR SPECIFIC AIM 5 HERE *****************
 
-; ---- 1. Reset: LEDs off, servo to center ----
-	LDR	R1, =LEDS_ALL_ADDR
+; ---- 1. Wait for SW1: servo centered, middle LED blinks ----
+	BL	WaitForStart
+
+; ---- 2. Make a new random rhythm and play it on the buzzer ----
+StartRound
+	LDR	R1, =LEDS_ALL_ADDR      ; LEDs off
 	MOV	R0, #0
 	STR	R0, [R1]
-	LDR	R0, =SERVO_CENTER
-	MOV	R1, #SERVO_FRAMES
-	BL	Servo_Hold
-
-; ---- 2. Play the rhythm on the buzzer ----
+	BL	MakeRhythm
+	MOV	R0, #500                ; short pause after the start press
+	BL	Wait_ms
 	BL	PlayRhythm
 
 ; ---- 3. "GO!" -- middle LED on, both players tap the rhythm back ----
@@ -213,27 +223,158 @@ ShowWinner
 	MOV	R1, #400
 	BL	Buzzer_Tone
 
+; One 20 ms servo frame per pass so SW1 is checked every 20 ms.
+; LED(s) toggle every 32 frames (~0.64 s) using bit 5 of the frame count.
+	MOV	R4, #0                  ; R4 = frame counter
 ShowWinner_Loop
-	LDR	R1, =LEDS_ALL_ADDR      ; LED(s) on 0.5 s, servo held on winner
-	STR	R7, [R1]
-	MOV	R0, R6
-	MOV	R1, #SERVO_FRAMES
-	BL	Servo_Hold
-
-	LDR	R1, =LEDS_ALL_ADDR      ; LED(s) off 0.5 s, servo still held
 	MOV	R0, #0
+	TST	R4, #0x20
+	BNE	ShowWinner_LED
+	MOV	R0, R7                  ; winner LED(s) on
+ShowWinner_LED
+	LDR	R1, =LEDS_ALL_ADDR
 	STR	R0, [R1]
-	MOV	R0, R6
-	MOV	R1, #SERVO_FRAMES
-	BL	Servo_Hold
 
-	B	ShowWinner_Loop         ; press reset to play again
+	MOV	R0, R6                  ; keep servo pointed at the winner
+	MOV	R1, #1
+	BL	Servo_Hold
+	ADD	R4, R4, #1
+
+	LDR	R1, =SW1_ADDR           ; SW1 pressed -> play again
+	LDR	R0, [R1]
+	TST	R0, #SW1
+	BNE	ShowWinner_Loop
+
+	MOV	R0, R4
+	BL	SeedFromPress
+	B	StartRound
 
 
 
 ; *********************************************************************
 ; ************************* AIM 5 SUBROUTINES *************************
 ; *********************************************************************
+
+; ******************** WaitForStart ********************
+; Keeps the servo centered and blinks the middle LED until SW1 is pressed,
+; then uses the press to seed the random number generator.
+; Input: none   Output: none
+; Modifies: R0-R3 (R4 saved)
+WaitForStart
+	PUSH	{R4, LR}
+	MOV	R4, #0                  ; R4 = frame counter
+
+WaitForStart_Loop
+	MOV	R0, #0
+	TST	R4, #0x20               ; toggle LED every 32 frames (~0.64 s)
+	BEQ	WaitForStart_LED
+	MOV	R0, #LED_MID
+WaitForStart_LED
+	LDR	R1, =LED_MID_ADDR
+	STR	R0, [R1]
+
+	LDR	R0, =SERVO_CENTER       ; one 20 ms servo frame
+	MOV	R1, #1
+	BL	Servo_Hold
+	ADD	R4, R4, #1
+
+	LDR	R1, =SW1_ADDR
+	LDR	R0, [R1]
+	TST	R0, #SW1
+	BNE	WaitForStart_Loop       ; 1 = not pressed
+
+	MOV	R0, R4
+	BL	SeedFromPress
+
+	POP	{R4, LR}
+	BX	LR
+
+
+
+; ******************** SeedFromPress ********************
+; Call right after SW1 is seen pressed. Counts how long SW1 stays held
+; with a very fast loop (a human can't hold it the same length twice),
+; mixes that and R0 into Seed, then waits out the release bounce.
+; Input:  R0 = any extra changing number (e.g. a frame counter)
+; Output: none
+; Modifies: R0-R3
+SeedFromPress
+	PUSH	{R4, LR}
+	MOV	R4, R0                  ; R4 = extra entropy
+	MOV	R2, #0                  ; R2 = hold counter
+	LDR	R1, =SW1_ADDR
+SeedFromPress_Held
+	ADD	R2, R2, #1
+	LDR	R0, [R1]
+	TST	R0, #SW1
+	BEQ	SeedFromPress_Held      ; still held (0 = pressed)
+
+	LDR	R1, =Seed               ; Seed = Seed*31 + frames, then XOR hold count
+	LDR	R0, [R1]
+	MOV	R3, #31
+	MUL	R0, R0, R3
+	ADD	R0, R0, R4
+	EOR	R0, R0, R2
+	STR	R0, [R1]
+
+	MOV	R0, #50                 ; let the button stop bouncing
+	BL	Wait_ms
+	POP	{R4, LR}
+	BX	LR
+
+
+
+; ******************** Random ********************
+; Linear congruential generator: Seed = Seed x 1664525 + 1013904223
+; Input: none   Output: R0 = new 32-bit random number
+; Modifies: R0-R2
+Random
+	LDR	R1, =Seed
+	LDR	R0, [R1]
+	LDR	R2, =1664525
+	MUL	R0, R0, R2
+	LDR	R2, =1013904223
+	ADD	R0, R0, R2
+	STR	R0, [R1]
+	BX	LR
+
+
+
+; ******************** MakeRhythm ********************
+; Fills Rhythm[] with N_INTERVALS random gaps picked from IntervalChoices.
+; Tries again until the total is between RHYTHM_MIN_MS and RHYTHM_MAX_MS.
+; Input: none   Output: Rhythm[] filled in
+; Modifies: R0-R3 (R4-R7 saved)
+MakeRhythm
+	PUSH	{R4-R7, LR}
+	LDR	R7, =IntervalChoices
+
+MakeRhythm_Retry
+	LDR	R4, =Rhythm             ; R4 -> Rhythm[0]
+	MOV	R5, #N_INTERVALS        ; R5 = gaps left to pick
+	MOV	R6, #0                  ; R6 = total length
+
+MakeRhythm_Loop
+	BL	Random
+	LSR	R0, R0, #16             ; use upper bits (better randomness)
+	AND	R0, R0, #3              ; 0..3
+	LDR	R0, [R7, R0, LSL #2]    ; R0 = IntervalChoices[0..3]
+	STR	R0, [R4], #4            ; Rhythm[i] = R0
+	ADD	R6, R6, R0
+	SUBS	R5, R5, #1
+	BNE	MakeRhythm_Loop
+
+	LDR	R0, =RHYTHM_MIN_MS      ; total in range?
+	CMP	R6, R0
+	BLO	MakeRhythm_Retry
+	LDR	R0, =RHYTHM_MAX_MS
+	CMP	R6, R0
+	BHI	MakeRhythm_Retry
+
+	POP	{R4-R7, LR}
+	BX	LR
+
+
 
 ; ******************** PlayRhythm ********************
 ; Plays N_NOTES beeps spaced by the intervals in the Rhythm table.
