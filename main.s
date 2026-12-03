@@ -56,7 +56,7 @@ N_INTERVALS         EQU (N_NOTES-1) ; gaps between beats
 RHYTHM_MIN_MS       EQU 5000        ; random rhythm total must be 5-8 s
 RHYTHM_MAX_MS       EQU 8000
 BEEP_MS             EQU 150         ; length of each beep (multiple of 10)
-GAME_TONE           EQU 9091        ; 880 Hz  (half-period ticks)
+GAME_TONE           EQU 10000       ; 800 Hz (half-period ticks) -- 8 full cycles = exactly 10 ms
 WIN_TONE            EQU 6079        ; 1316 Hz (half-period ticks)
 DEBOUNCE_MS         EQU 30          ; ignore button for 30 ms after a change
 START_TIMEOUT       EQU 10000       ; give up if nobody taps within 10 s
