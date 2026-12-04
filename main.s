@@ -6,7 +6,7 @@
 ;   Specific Aim 5 -- Two-Player Rhythm Duel.
 ;   After reset the middle LED blinks: press SW1 (on the LaunchPad) to start.
 ;   A new RANDOM 5-8 s rhythm is made each round (seeded by exactly how long
-;   SW1 was held) and played on the buzzer (middle LED flashes each beat). When the middle LED stays ON, both players tap the rhythm
+;   SW1 was held) and played on the buzzer (middle LED flashes each beat). When the green GO LED (PB3) turns ON, both players tap the rhythm
 ;   back on their own button at the same time. Each player's LED lights
 ;   while their button is held. The time between consecutive taps is
 ;   compared to the original rhythm; the smaller total error wins.
@@ -16,6 +16,7 @@
 ;
 ; Hardware map:
 ;   PB0 = Player 1 LED     PB1 = middle/status LED     PB2 = Player 2 LED
+;   PB3 = green GO LED (on = start tapping)
 ;   PC4 = Player 1 button  PC5 = Player 2 button  (active low, pull-ups)
 ;   PD2 = passive buzzer   PA2 = servo signal
 ;   PF4 = SW1 on the LaunchPad = START / RESTART (already wired on board)
@@ -38,8 +39,9 @@ GPIO_PORTF_DATA_INS	EQU	0x40025044	; read input pins on Port F
 GPIO_PORTF_DATA_OUT	EQU	0x40025038	; write to output pins on Port F
 
 ; Bit-specific data addresses (base + (pin mask << 2))
-LEDS_ALL_ADDR       EQU 0x4000501C  ; PB0-PB2
+LEDS_ALL_ADDR       EQU 0x4000503C  ; PB0-PB3 (all LEDs incl. green)
 LED_MID_ADDR        EQU 0x40005008  ; PB1 only
+LED_GO_ADDR         EQU 0x40005020  ; PB3 only (green GO LED)
 LEDS_PLAYER_ADDR    EQU 0x40005014  ; PB0 + PB2 only
 BUTTONS_ADDR        EQU 0x400060C0  ; PC4 + PC5 only
 SW1_ADDR            EQU 0x40025040  ; PF4 only (on-board SW1)
@@ -48,6 +50,7 @@ NVIC_ST_CURRENT_R   EQU 0xE000E018  ; SysTick current value (extra randomness)
 LED_P1              EQU 0x01        ; PB0
 LED_MID             EQU 0x02        ; PB1
 LED_P2              EQU 0x04        ; PB2
+LED_GO              EQU 0x08        ; PB3
 LED_ALL             EQU 0x07
 BTN_P1              EQU 0x10        ; PC4 (0 = pressed)
 BTN_P2              EQU 0x20        ; PC5 (0 = pressed)
@@ -194,14 +197,14 @@ StartRound
 	BL	Wait_ms
 	BL	PlayRhythm
 
-; ---- 3. "GO!" -- middle LED on, both players tap the rhythm back ----
-	LDR	R1, =LED_MID_ADDR
-	MOV	R0, #LED_MID
+; ---- 3. "GO!" -- green LED on, both players tap the rhythm back ----
+	LDR	R1, =LED_GO_ADDR
+	MOV	R0, #LED_GO
 	STR	R0, [R1]
 
 	BL	RecordTaps
 
-	LDR	R1, =LEDS_ALL_ADDR      ; round over: all LEDs off
+	LDR	R1, =LEDS_ALL_ADDR      ; round over: all LEDs off (green too)
 	MOV	R0, #0
 	STR	R0, [R1]
 

@@ -57,7 +57,7 @@ portBconfig
 ; step 5: set direction register
 	LDR	R1, =GPIO_PORTB_DIR_R
 	LDR	R0, [R1]
-	ORR	R0, R0, #0x07           ; bits 0, 1, 2 to output
+	ORR	R0, R0, #0x0F           ; bits 0-3 to output (PB3 = green GO LED)
 	STR	R0, [R1]
 	
 ; step 6: clear bits in alternate function register
@@ -69,7 +69,7 @@ portBconfig
 ; step 7: enable digital port
 	LDR	R1, =GPIO_PORTB_DEN_R
 	LDR	R0, [R1]
-	ORR	R0, R0, #0x07           ; digital enable on PB0-PB2
+	ORR	R0, R0, #0x0F           ; digital enable on PB0-PB3
 	STR	R0, [R1]
 
 
@@ -79,4 +79,4 @@ portBconfig
 	
 	ALIGN
 		
-	END
+	END
