@@ -1,18 +1,20 @@
 ;****************** main.s ***************
 ; Program written by: Group 20 -- Minh Pham, Abheek Satishkumar, Caleb Schrader
 ; Date Created: 11/10/2026
-; Last Modified: 12/03/2026
+; Last Modified: 12/04/2026
 ; Brief description of the program:
 ;   Specific Aim 5 -- Two-Player Rhythm Duel.
 ;   After reset the middle LED blinks: press SW1 (on the LaunchPad) to start.
-;   A new RANDOM 5-8 s rhythm is made each round (seeded by exactly how long
-;   SW1 was held) and played on the buzzer (middle LED flashes each beat). When the green GO LED (PB3) turns ON, both players tap the rhythm
+;   A random song snippet is picked (Mary Had a Little Lamb, Twinkle Twinkle
+;   Little Star, or Jingle Bells -- never the same one twice in a row) and
+;   played on the buzzer (~6 s, middle LED flashes with each note).
+;   When the green GO LED (PB3) turns ON, both players tap the song's rhythm
 ;   back on their own button at the same time. Each player's LED lights
 ;   while their button is held. The time between consecutive taps is
-;   compared to the original rhythm; the smaller total error wins.
-;   The servo turns toward the winner's button and the winner's LED blinks
-;   (all 3 LEDs blink + servo stays home on a tie). Press SW1 to play again.
-;   SW1 also restarts the round at ANY time (during the rhythm or tapping).
+;   compared to the song's timing; the smaller total error wins.
+;   The servo turns toward the winner (Player 1 = RIGHT, Player 2 = LEFT)
+;   and the winner's LED blinks (all LEDs blink + servo stays home on a tie).
+;   SW1 at ANY time: servo goes home and a new round starts.
 ;
 ; Hardware map:
 ;   PB0 = Player 1 LED     PB1 = middle/status LED     PB2 = Player 2 LED
@@ -26,9 +28,9 @@
 ;   and direction (1.5 ms = stop). So the program keeps track of how far it
 ;   has turned (ServoOffset, in 20 ms steps) and turns it back the same
 ;   amount before every round. "Home" = where it was at first power-up.
-	
+
 		THUMB
-				
+
  ; ********************************************************************
  ; ********************* EQU Label Definitions ************************
  ; ********************************************************************
@@ -44,6 +46,7 @@ LED_MID_ADDR        EQU 0x40005008  ; PB1 only
 LED_GO_ADDR         EQU 0x40005020  ; PB3 only (green GO LED)
 LEDS_PLAYER_ADDR    EQU 0x40005014  ; PB0 + PB2 only
 BUTTONS_ADDR        EQU 0x400060C0  ; PC4 + PC5 only
+BUZZER_ADDR         EQU 0x40007010  ; PD2 only
 SW1_ADDR            EQU 0x40025040  ; PF4 only (on-board SW1)
 NVIC_ST_CURRENT_R   EQU 0xE000E018  ; SysTick current value (extra randomness)
 
@@ -51,22 +54,29 @@ LED_P1              EQU 0x01        ; PB0
 LED_MID             EQU 0x02        ; PB1
 LED_P2              EQU 0x04        ; PB2
 LED_GO              EQU 0x08        ; PB3
-LED_ALL             EQU 0x07
+LED_ALL             EQU 0x07        ; PB0-PB2 (used for a tie)
 BTN_P1              EQU 0x10        ; PC4 (0 = pressed)
 BTN_P2              EQU 0x20        ; PC5 (0 = pressed)
+BUZZER_PIN          EQU 0x04        ; PD2
 SW1                 EQU 0x10        ; PF4 (0 = pressed)
 
 ; Timing (16 MHz system clock)
 TICK_1MS            EQU 16000       ; SysTick ticks in 1 ms
 
-; Rhythm / game settings
-N_NOTES             EQU 8           ; beats in the rhythm (= taps per player)
-N_INTERVALS         EQU (N_NOTES-1) ; gaps between beats
-RHYTHM_MIN_MS       EQU 5000        ; random rhythm total must be 5-8 s
-RHYTHM_MAX_MS       EQU 8000
-BEEP_MS             EQU 150         ; length of each beep (multiple of 10)
-GAME_TONE           EQU 10000       ; 800 Hz (half-period ticks) -- 8 full cycles = exactly 10 ms
-WIN_TONE            EQU 6079        ; 1316 Hz (half-period ticks)
+; Musical notes: half-period in SysTick ticks = 8,000,000 / frequency
+N_C5                EQU 15289       ; 523 Hz
+N_D5                EQU 13621       ; 587 Hz
+N_E5                EQU 12135       ; 659 Hz
+N_F5                EQU 11454       ; 698 Hz
+N_G5                EQU 10204       ; 784 Hz
+N_A5                EQU 9091        ; 880 Hz
+N_C6                EQU 7645        ; 1047 Hz
+
+; Song / game settings
+NUM_SONGS           EQU 3           ; entries in SongTable
+MAX_NOTES           EQU 16          ; longest song allowed (array size)
+NOTE_GAP_MS         EQU 60          ; silence between notes (so repeats are heard)
+LAST_NOTE_MS        EQU 600         ; how long the final note rings
 DEBOUNCE_MS         EQU 30          ; ignore button for 30 ms after a change
 START_TIMEOUT       EQU 10000       ; give up if nobody taps within 10 s
 IDLE_TIMEOUT        EQU 3000        ; round ends 3 s after the last tap
@@ -76,44 +86,75 @@ MISS_PENALTY        EQU 2000        ; ms of error per missing tap interval
 SERVO_STOP          EQU 24000       ; 1.5 ms -> stopped
                                     ;  (if it creeps when it should be still,
                                     ;   nudge this up/down by ~100-300)
-SERVO_SPIN_CW       EQU 20800       ; 1.3 ms -> slow clockwise   (toward P1)
-SERVO_SPIN_CCW      EQU 27200       ; 1.7 ms -> slow counterclockwise (toward P2)
-SPIN_FRAMES         EQU 15          ; turn for 15 x 20 ms = 0.3 s toward winner
+SERVO_TO_P1         EQU 28800       ; 1.8 ms -> turns RIGHT toward Player 1
+SERVO_TO_P2         EQU 19200       ; 1.2 ms -> turns LEFT  toward Player 2
+                                    ;  (turns the wrong way? swap these two)
+SPIN_FRAMES         EQU 25          ; turn for 25 x 20 ms = 0.5 s toward winner
                                     ;  (raise/lower to turn more/less)
-SERVO_MAGIC         EQU 0x5E7A0C42  ; marks ServoOffset as valid after a reset
+SERVO_MAGIC         EQU 0x5E7A0C43  ; marks ServoOffset as valid after a reset
 MAX_OFFSET          EQU 200         ; bigger than this = RAM garbage, ignore
 
 ; Player record layout (one per player, in RAM)
 P_COUNT             EQU 0           ; # of taps recorded
 P_PREV              EQU 4           ; last debounced state (1 = pressed)
 P_LOCK              EQU 8           ; debounce countdown (ms)
-P_TIMES             EQU 12          ; tap times in ms, N_NOTES words
-P_SIZE              EQU (P_TIMES + 4*N_NOTES)
-	
-	
+P_TIMES             EQU 12          ; tap times in ms, MAX_NOTES words
+P_SIZE              EQU (P_TIMES + 4*MAX_NOTES)
+
+
 ; *********************************************************************
 ; ************************* ROM CONSTANTS AREA ************************
 ; *********************************************************************
 ; Constants and code area starts at address 0x0000.0000
 	AREA    MyConstants, DATA, READONLY, ALIGN=2		; Flash EEPROM
 
-; Gap lengths (ms) the random rhythm is built from -- start of one beep to
-; the start of the next. Must be exactly 4 values, each bigger than BEEP_MS.
-IntervalChoices
-	DCD	500, 750, 1000, 1500
-			
-		 
+; ---------------------------------------------------------------------
+; Songs. Each one is:
+;   DCD <number of notes>
+;   DCD <note>, <ms until the NEXT note starts>   ... one pair per note
+; The last note's time is 0. Every non-zero time must be > NOTE_GAP_MS,
+; and a song can have at most MAX_NOTES notes.
+; (quarter note = 400-450 ms, half = 2 quarters, etc.)
+; ---------------------------------------------------------------------
+SongTable
+	DCD	Song_Mary, Song_Twinkle, Song_Jingle
+
+; "Ma-ry had a lit-tle lamb, lit-tle lamb, lit-tle lamb"   (~6.2 s)
+Song_Mary
+	DCD	13
+	DCD	N_E5,400, N_D5,400, N_C5,400, N_D5,400, N_E5,400, N_E5,400, N_E5,800
+	DCD	N_D5,400, N_D5,400, N_D5,800
+	DCD	N_E5,400, N_G5,400, N_G5,0
+
+; "Twin-kle twin-kle lit-tle star, how I won-der what you are"   (~6.2 s)
+Song_Twinkle
+	DCD	14
+	DCD	N_C5,400, N_C5,400, N_G5,400, N_G5,400, N_A5,400, N_A5,400, N_G5,800
+	DCD	N_F5,400, N_F5,400, N_E5,400, N_E5,400, N_D5,400, N_D5,400, N_C5,0
+
+; "Jin-gle bells, jin-gle bells, jin-gle all the way"   (~6.0 s)
+Song_Jingle
+	DCD	11
+	DCD	N_E5,450, N_E5,450, N_E5,900
+	DCD	N_E5,450, N_E5,450, N_E5,900
+	DCD	N_E5,450, N_G5,450, N_C5,675, N_D5,225, N_E5,0
+
+
 ; *********************************************************************
 ; ************************* RAM VARIABLES AREA ************************
 ; *********************************************************************
 ; SRAM variables area starts at address 0x2000.0000
 	AREA    MyVariables, DATA, READWRITE, ALIGN=2		; SRAM
 
-Rhythm	SPACE	4*N_INTERVALS   ; this round's random gaps (ms)
+Rhythm	SPACE	4*MAX_NOTES     ; this round's gaps between notes (ms)
+NumNotes	SPACE	4           ; # of notes in this round's song
+SongPtr	SPACE	4               ; -> first note pair of this round's song
+SongNum	SPACE	4               ; 0 = Mary, 1 = Twinkle, 2 = Jingle Bells
 Seed	SPACE	4               ; random number generator state
 MainSP	SPACE	4               ; stack pointer at the top level (for restart)
 ServoMagic	SPACE	4           ; = SERVO_MAGIC once ServoOffset is valid
-ServoOffset	SPACE	4           ; net turn from home in 20 ms steps (+ = CW)
+ServoOffset	SPACE	4           ; net turn from home in 20 ms steps
+                                ;  (+ = toward Player 1, - = toward Player 2)
 ; NOTE: Startup.s does not clear RAM, so ServoMagic/ServoOffset survive the
 ;       reset button. That's what lets the servo find home after a reset.
 Player1	SPACE	P_SIZE
@@ -122,13 +163,13 @@ Score1	SPACE	4               ; total error (ms) -- add to Watch window
 Score2	SPACE	4
 Winner	SPACE	4               ; 1 = Player 1, 2 = Player 2, 0 = tie
 
-		  
+
 ; *********************************************************************
 ; *************************** CODE AREA IN ROM ************************
 ; *********************************************************************
 	AREA    |.text|, CODE, READONLY, ALIGN=2		; Flash ROM
-		    
-		  
+
+
 	EXPORT  Start
 ; Port Configuration Subroutine Labels
 	IMPORT	portAconfig
@@ -146,9 +187,8 @@ Winner	SPACE	4               ; 1 = Player 1, 2 = Player 2, 0 = tie
 	IMPORT	specificAim3_buzzer
 	IMPORT	specificAim4_motor
 ; Helpers shared with the specific aims
-	IMPORT	Buzzer_Tone             ; specificAim3_buzzer.s
 	IMPORT	Servo_Hold              ; specificAim4_motor.s
-			  
+
 
 
 
@@ -186,16 +226,16 @@ Start
 	BL	ServoHome
 	BL	WaitForStart
 
-; ---- 2. Make a new random rhythm and play it on the buzzer ----
+; ---- 2. Every round starts here (SW1 always comes back here) ----
 StartRound
-	LDR	R1, =LEDS_ALL_ADDR      ; LEDs off
+	LDR	R1, =LEDS_ALL_ADDR      ; all LEDs off
 	MOV	R0, #0
 	STR	R0, [R1]
-	BL	ServoHome               ; undo last round's turn toward the winner
-	BL	MakeRhythm
-	MOV	R0, #500                ; short pause after the start press
-	BL	Wait_ms
-	BL	PlayRhythm
+	BL	ServoHome               ; servo back to home position
+	BL	PickSong                ; random song (not the same as last time)
+	MOV	R0, #500                ; short pause after the SW1 press
+	BL	Wait_ms_Check
+	BL	PlaySong
 
 ; ---- 3. "GO!" -- green LED on, both players tap the rhythm back ----
 	LDR	R1, =LED_GO_ADDR
@@ -208,7 +248,7 @@ StartRound
 	MOV	R0, #0
 	STR	R0, [R1]
 
-; ---- 4. Score each player (lower = closer to the original rhythm) ----
+; ---- 4. Score each player (lower = closer to the song's timing) ----
 	LDR	R0, =Player1
 	BL	ScorePlayer
 	MOV	R4, R0                  ; R4 = Player 1 error
@@ -232,30 +272,29 @@ StartRound
 	B	ShowWinner
 
 Player1Wins
-	MOV	R6, #1                  ; turn clockwise toward Player 1
+	MOV	R6, #1                  ; turn RIGHT toward Player 1
 	MOV	R7, #LED_P1
 	MOV	R0, #1
 	B	ShowWinner
 
 Player2Wins
-	MOV	R6, #-1                 ; turn counterclockwise toward Player 2
+	MOV	R6, #-1                 ; turn LEFT toward Player 2
 	MOV	R7, #LED_P2
 	MOV	R0, #2
 
-; ---- 6. Show the winner until reset ----
-; R6 = servo direction (+1 CW / -1 CCW / 0 none), R7 = LED pattern
+; ---- 6. Show the winner until SW1 is pressed ----
+; R6 = servo direction (+1 P1 / -1 P2 / 0 none), R7 = LED pattern
 ShowWinner
 	LDR	R1, =Winner
 	STR	R0, [R1]
 
-	LDR	R0, =WIN_TONE           ; victory beep
-	MOV	R1, #400
-	BL	Buzzer_Tone
+	BL	VictoryJingle
 
 	CMP	R6, #0                  ; turn the servo toward the winner
 	BEQ	ShowWinner_Turned
 	MOV	R4, #SPIN_FRAMES
 ShowWinner_Turn
+	BL	CheckRestart            ; SW1 works even while it's turning
 	MOV	R0, R6
 	BL	ServoStep               ; one 20 ms step (also updates ServoOffset)
 	SUBS	R4, R4, #1
@@ -279,14 +318,8 @@ ShowWinner_LED
 	BL	Servo_Hold
 	ADD	R4, R4, #1
 
-	LDR	R1, =SW1_ADDR           ; SW1 pressed -> play again
-	LDR	R0, [R1]
-	TST	R0, #SW1
-	BNE	ShowWinner_Loop
-
-	MOV	R0, R4
-	BL	SeedFromPress
-	B	StartRound
+	BL	CheckRestart            ; SW1 -> servo home + new round
+	B	ShowWinner_Loop
 
 	LTORG                           ; literal pool (keeps LDR =constants in range)
 
@@ -308,9 +341,10 @@ CheckRestart
 	BX	LR
 
 ; ******************** AbortRound ********************
-; Jumped to (not called) when SW1 is pressed mid-round.
-; Restores the top-level stack, turns the LEDs off, reseeds the random
-; number generator from this press, and starts a brand-new round.
+; Jumped to (not called) when SW1 is pressed during a round or on the
+; winner screen. Restores the top-level stack, silences everything,
+; reseeds the random number generator from this press, and starts a new
+; round (StartRound turns the servo back home first).
 AbortRound
 	LDR	R0, =MainSP             ; unwind all nested subroutine calls
 	LDR	R0, [R0]
@@ -318,6 +352,8 @@ AbortRound
 
 	LDR	R1, =LEDS_ALL_ADDR      ; LEDs off
 	MOV	R0, #0
+	STR	R0, [R1]
+	LDR	R1, =BUZZER_ADDR        ; buzzer pin low
 	STR	R0, [R1]
 
 	LDR	R0, =NVIC_ST_CURRENT_R  ; extra randomness: SysTick count
@@ -331,16 +367,16 @@ AbortRound
 
 ; ******************** ServoStep ********************
 ; Turns the servo for one 20 ms step and records it in ServoOffset.
-; Input:  R0 = +1 (clockwise) or -1 (counterclockwise)
+; Input:  R0 = +1 (toward Player 1 / right) or -1 (toward Player 2 / left)
 ; Output: none
 ; Modifies: R0-R3 (R4 saved)
 ServoStep
 	PUSH	{R4, LR}
 	MOV	R4, R0                  ; R4 = direction
-	LDR	R0, =SERVO_SPIN_CCW
+	LDR	R0, =SERVO_TO_P2
 	CMP	R4, #0
 	BLT	ServoStep_Go
-	LDR	R0, =SERVO_SPIN_CW
+	LDR	R0, =SERVO_TO_P1
 ServoStep_Go
 	MOV	R1, #1                  ; one frame = 20 ms
 	BL	Servo_Hold
@@ -381,10 +417,10 @@ ServoHome_Loop
 	CMP	R4, #0
 	BEQ	ServoHome_Done          ; home!
 	BGT	ServoHome_Back
-	MOV	R0, #1                  ; offset < 0 -> turn clockwise
+	MOV	R0, #1                  ; offset < 0 -> turn toward Player 1
 	B	ServoHome_Step
 ServoHome_Back
-	MOV	R0, #-1                 ; offset > 0 -> turn counterclockwise
+	MOV	R0, #-1                 ; offset > 0 -> turn toward Player 2
 ServoHome_Step
 	BL	ServoStep
 	LDR	R1, =ServoOffset
@@ -493,100 +529,160 @@ Random
 	STR	R0, [R1]
 	BX	LR
 
+	LTORG                           ; literal pool (keeps LDR =constants in range)
 
 
-; ******************** MakeRhythm ********************
-; Fills Rhythm[] with N_INTERVALS random gaps picked from IntervalChoices.
-; Tries again until the total is between RHYTHM_MIN_MS and RHYTHM_MAX_MS.
-; Input: none   Output: Rhythm[] filled in
-; Modifies: R0-R3 (R4-R7 saved)
-MakeRhythm
-	PUSH	{R4-R7, LR}
-	LDR	R7, =IntervalChoices
 
-MakeRhythm_Retry
-	LDR	R4, =Rhythm             ; R4 -> Rhythm[0]
-	MOV	R5, #N_INTERVALS        ; R5 = gaps left to pick
-	MOV	R6, #0                  ; R6 = total length
-
-MakeRhythm_Loop
+; ******************** PickSong ********************
+; Picks a random song from SongTable (never the same one twice in a row),
+; then sets NumNotes, SongPtr, SongNum and copies its gaps into Rhythm[].
+; Input: none   Output: the variables above
+; Modifies: R0-R3 (R4-R6 saved)
+PickSong
+	PUSH	{R4-R6, LR}
+PickSong_Retry
 	BL	Random
 	LSR	R0, R0, #16             ; use upper bits (better randomness)
 	AND	R0, R0, #3              ; 0..3
-	LDR	R0, [R7, R0, LSL #2]    ; R0 = IntervalChoices[0..3]
-	STR	R0, [R4], #4            ; Rhythm[i] = R0
-	ADD	R6, R6, R0
+	CMP	R0, #NUM_SONGS
+	BHS	PickSong_Retry          ; 3 isn't a song, roll again
+	LDR	R1, =SongNum
+	LDR	R2, [R1]
+	CMP	R0, R2
+	BEQ	PickSong_Retry          ; same song as last round, roll again
+	STR	R0, [R1]
+
+	LDR	R1, =SongTable
+	LDR	R4, [R1, R0, LSL #2]    ; R4 -> song
+	LDR	R5, [R4], #4            ; R5 = # notes, R4 -> first note pair
+	LDR	R1, =NumNotes
+	STR	R5, [R1]
+	LDR	R1, =SongPtr
+	STR	R4, [R1]
+
+	LDR	R6, =Rhythm             ; copy the N-1 gaps into Rhythm[]
+	SUB	R5, R5, #1
+PickSong_Copy
+	CMP	R5, #0
+	BEQ	PickSong_Done
+	LDR	R0, [R4, #4]            ; time from this note to the next
+	STR	R0, [R6], #4
+	ADD	R4, R4, #8              ; next note pair
+	SUB	R5, R5, #1
+	B	PickSong_Copy
+
+PickSong_Done
+	POP	{R4-R6, LR}
+	BX	LR
+
+
+
+; ******************** PlaySong ********************
+; Plays this round's song. Each note sounds for (gap - NOTE_GAP_MS), then
+; NOTE_GAP_MS of silence, so the next note starts exactly 'gap' ms later.
+; The middle LED is on while each note sounds. SW1 restarts at any time.
+; Input: none   Output: none
+; Modifies: R0-R3 (R4-R7 saved)
+PlaySong
+	PUSH	{R4-R7, LR}
+	LDR	R4, =SongPtr
+	LDR	R4, [R4]                ; R4 -> current note pair
+	LDR	R5, =NumNotes
+	LDR	R5, [R5]                ; R5 = notes left
+	LDR	R6, =LED_MID_ADDR
+
+PlaySong_Loop
+	LDR	R7, [R4, #4]            ; R7 = ms until next note (0 = last note)
+	MOV	R0, #LED_MID
+	STR	R0, [R6]
+
+	LDR	R0, [R4]                ; R0 = note (half-period)
+	LDR	R1, =LAST_NOTE_MS
+	CMP	R7, #0
+	BEQ	PlaySong_Note
+	SUB	R1, R7, #NOTE_GAP_MS    ; R1 = how long the note sounds
+PlaySong_Note
+	BL	PlayNote
+
+	MOV	R0, #0                  ; LED off
+	STR	R0, [R6]
 	SUBS	R5, R5, #1
-	BNE	MakeRhythm_Loop
+	BEQ	PlaySong_Done           ; that was the last note
 
-	LDR	R0, =RHYTHM_MIN_MS      ; total in range?
-	CMP	R6, R0
-	BLO	MakeRhythm_Retry
-	LDR	R0, =RHYTHM_MAX_MS
-	CMP	R6, R0
-	BHI	MakeRhythm_Retry
+	MOV	R0, #NOTE_GAP_MS        ; short silence before the next note
+	BL	Wait_ms_Check
+	ADD	R4, R4, #8              ; next note pair
+	B	PlaySong_Loop
 
+PlaySong_Done
 	POP	{R4-R7, LR}
+	BX	LR
+
+
+
+; ******************** PlayNote ********************
+; Square wave on the buzzer. Checks SW1 every half-period so a restart is
+; instant. Total time is accurate to within one half-period.
+; Input:  R0 = half-period in SysTick ticks (e.g. N_E5)
+;         R1 = duration in ms
+; Output: none
+; Modifies: R0-R3 (R4-R7 saved)
+PlayNote
+	PUSH	{R4-R7, LR}
+	MOV	R4, R0                  ; R4 = half-period (ticks)
+	LDR	R2, =TICK_1MS
+	MUL	R5, R1, R2              ; R5 = duration in ticks
+	UDIV	R5, R5, R4              ; R5 = number of half-periods
+	LDR	R6, =BUZZER_ADDR
+	MOV	R7, #BUZZER_PIN         ; R7 = level to write next
+	CMP	R5, #0
+	BEQ	PlayNote_Done
+
+PlayNote_Loop
+	STR	R7, [R6]                ; write pin, then flip for next time
+	EOR	R7, R7, #BUZZER_PIN
+	MOV	R0, R4
+	BL	SysTick_Wait
+	BL	CheckRestart
+	SUBS	R5, R5, #1
+	BNE	PlayNote_Loop
+
+PlayNote_Done
+	MOV	R0, #0                  ; leave the buzzer pin low
+	STR	R0, [R6]
+	POP	{R4-R7, LR}
+	BX	LR
+
+
+
+; ******************** VictoryJingle ********************
+; Quick C-E-G-C arpeggio when the winner is announced.
+; Modifies: R0-R3
+VictoryJingle
+	PUSH	{R4, LR}
+	LDR	R0, =N_C5
+	MOV	R1, #120
+	BL	PlayNote
+	LDR	R0, =N_E5
+	MOV	R1, #120
+	BL	PlayNote
+	LDR	R0, =N_G5
+	MOV	R1, #120
+	BL	PlayNote
+	LDR	R0, =N_C6
+	MOV	R1, #300
+	BL	PlayNote
+	POP	{R4, LR}
 	BX	LR
 
 	LTORG                           ; literal pool (keeps LDR =constants in range)
 
 
 
-; ******************** PlayRhythm ********************
-; Plays N_NOTES beeps spaced by the intervals in the Rhythm table.
-; The middle LED is on during each beep.
-; Input: none   Output: none
-; Modifies: R0-R3 (R4-R6 saved)
-PlayRhythm
-	PUSH	{R4-R6, LR}
-	LDR	R4, =Rhythm             ; R4 -> next interval
-	MOV	R5, #N_NOTES            ; R5 = beeps left
-	LDR	R6, =LED_MID_ADDR
-
-PlayRhythm_Loop
-	MOV	R0, #LED_MID            ; beep with middle LED on
-	STR	R0, [R6]
-	BL	Beep
-	MOV	R0, #0
-	STR	R0, [R6]
-
-	SUBS	R5, R5, #1
-	BEQ	PlayRhythm_Done         ; that was the last beep
-
-	LDR	R0, [R4], #4            ; R0 = interval, advance pointer
-	SUB	R0, R0, #BEEP_MS        ; silence = interval - beep length
-	BL	Wait_ms_Check           ; (SW1 restarts the round)
-	B	PlayRhythm_Loop
-
-PlayRhythm_Done
-	POP	{R4-R6, LR}
-	BX	LR
-
-
-
-; ******************** Beep ********************
-; Plays GAME_TONE for BEEP_MS, in 10 ms pieces so SW1 can still restart.
-; Modifies: R0-R3 (R4 saved)
-Beep
-	PUSH	{R4, LR}
-	MOV	R4, #(BEEP_MS/10)
-Beep_Loop
-	BL	CheckRestart
-	LDR	R0, =GAME_TONE
-	MOV	R1, #10
-	BL	Buzzer_Tone
-	SUBS	R4, R4, #1
-	BNE	Beep_Loop
-	POP	{R4, LR}
-	BX	LR
-
-
-
 ; ******************** RecordTaps ********************
 ; Polls both buttons every 1 ms and records the time (ms since GO) of each
 ; player's taps. Player LEDs mirror their buttons.
-; Ends when both players have N_NOTES taps, or nobody taps for
+; Ends when both players have NumNotes taps, or nobody taps for
 ; START_TIMEOUT ms at the start, or IDLE_TIMEOUT ms after the last tap.
 ; Input: none   Output: Player1 / Player2 records filled in
 ; Modifies: R0-R3, R12 (R4-R7 saved)
@@ -655,13 +751,15 @@ RecordTaps_P2
 
 	; -- both players finished? --
 RecordTaps_CheckDone
+	LDR	R2, =NumNotes
+	LDR	R2, [R2]                ; R2 = taps needed
 	LDR	R0, =Player1
 	LDR	R0, [R0, #P_COUNT]
-	CMP	R0, #N_NOTES
+	CMP	R0, R2
 	BLO	RecordTaps_CheckTime
 	LDR	R0, =Player2
 	LDR	R0, [R0, #P_COUNT]
-	CMP	R0, #N_NOTES
+	CMP	R0, R2
 	BHS	RecordTaps_Done
 
 	; -- timeout? --
@@ -724,7 +822,9 @@ Player_Update_Check
 	BEQ	Player_Update_Exit      ; it was a release, not a press
 
 	LDR	R3, [R4, #P_COUNT]      ; new press!
-	CMP	R3, #N_NOTES
+	LDR	R12, =NumNotes
+	LDR	R12, [R12]
+	CMP	R3, R12
 	BHS	Player_Update_Exit      ; already have enough taps
 	ADD	R12, R4, #P_TIMES
 	STR	R2, [R12, R3, LSL #2]   ; times[count] = now
@@ -743,27 +843,29 @@ Player_Update_Exit
 ; Each interval the player never tapped adds MISS_PENALTY instead.
 ; Input:  R0 -> player record
 ; Output: R0 = total error in ms (lower is better)
-; Modifies: R0-R3 (R4-R7 saved)
+; Modifies: R0-R3 (R4-R8 saved)
 ScorePlayer
-	PUSH	{R4-R7, LR}
+	PUSH	{R4-R8, LR}
 	LDR	R5, [R0, #P_COUNT]      ; R5 = # taps
 	ADD	R4, R0, #P_TIMES        ; R4 -> times[0]
-	LDR	R6, =Rhythm             ; R6 -> original intervals
+	LDR	R6, =Rhythm             ; R6 -> song's gaps
 	MOV	R7, #0                  ; R7 = error total
+	LDR	R8, =NumNotes
+	LDR	R8, [R8]                ; R8 = # notes in the song
 	MOV	R3, #1                  ; R3 = i
 
 ScorePlayer_Loop
-	CMP	R3, #N_NOTES
+	CMP	R3, R8
 	BHS	ScorePlayer_Done
-	LDR	R1, [R6], #4            ; R1 = original interval
+	LDR	R1, [R6], #4            ; R1 = song's gap
 	CMP	R3, R5
 	BHS	ScorePlayer_Missing     ; tap i never happened
 
 	LDR	R0, [R4, R3, LSL #2]    ; t[i]
 	SUB	R2, R3, #1
 	LDR	R2, [R4, R2, LSL #2]    ; t[i-1]
-	SUB	R0, R0, R2              ; player's interval
-	SUBS	R0, R0, R1              ; minus original
+	SUB	R0, R0, R2              ; player's gap
+	SUBS	R0, R0, R1              ; minus song's gap
 	BPL	ScorePlayer_Add
 	RSB	R0, R0, #0              ; absolute value
 ScorePlayer_Add
@@ -780,7 +882,7 @@ ScorePlayer_Next
 
 ScorePlayer_Done
 	MOV	R0, R7
-	POP	{R4-R7, LR}
+	POP	{R4-R8, LR}
 	BX	LR
 
 	LTORG                           ; literal pool (keeps LDR =constants in range)
@@ -821,6 +923,8 @@ Wait_ms_Done
 	POP	{R4, LR}
 	BX	LR
 
-      
+	LTORG                           ; literal pool (keeps LDR =constants in range)
+
+
     ALIGN      ; make sure the end of this section is aligned
     END        ; end of file
