@@ -86,12 +86,12 @@ MISS_PENALTY        EQU 2000        ; ms of error per missing tap interval
 SERVO_STOP          EQU 24000       ; 1.5 ms -> stopped
                                     ;  (if it creeps when it should be still,
                                     ;   nudge this up/down by ~100-300)
-SERVO_TO_P1         EQU 28800       ; 1.8 ms -> turns RIGHT toward Player 1
-SERVO_TO_P2         EQU 19200       ; 1.2 ms -> turns LEFT  toward Player 2
+SERVO_TO_P1         EQU 19200       ; 1.2 ms -> turns RIGHT toward Player 1
+SERVO_TO_P2         EQU 28800       ; 1.8 ms -> turns LEFT  toward Player 2
                                     ;  (turns the wrong way? swap these two)
 SPIN_FRAMES         EQU 25          ; turn for 25 x 20 ms = 0.5 s toward winner
                                     ;  (raise/lower to turn more/less)
-SERVO_MAGIC         EQU 0x5E7A0C43  ; marks ServoOffset as valid after a reset
+SERVO_MAGIC         EQU 0x5E7A0C44  ; marks ServoOffset as valid after a reset
 MAX_OFFSET          EQU 200         ; bigger than this = RAM garbage, ignore
 
 ; Player record layout (one per player, in RAM)
